@@ -54,6 +54,32 @@ def test_BatchedDataLoader():
 
     os.remove(dummy_fname)
 
+def test_BatchedDataLoader_hit_budget():
+    dummy_fname = "_dummy_file.hdf5"
+    ntau, nhits_per_event = 16, [10, 25, 60, 200]
+    with h5py.File(dummy_fname, "w") as fout:
+        train_group = fout.create_group("training")
+        for event_no, nhits in enumerate(nhits_per_event):
+            train_group.create_dataset("evt_{}".format(event_no), data=np.array([np.ones((nhits, 4)) * t for t in range(ntau + 1)]))
+
+    with h5py.File(dummy_fname, "r") as fin:
+        # Candidate batch sizes are the divisors of 16 below sqrt(16): 1, 2. Budget 50 fits 2*10 and 2*25;
+        # 60 and 200 hits exceed it even alone, so fall back to 1. hit_budget overrides batch_size
+        dataloader = BatchedDataLoader(fin, "training", batch_size=4, hit_budget=50)
+        assert [dataloader.batch_size_per_event["evt_{}".format(i)] for i in range(4)] == [2, 2, 1, 1]
+        assert dataloader.nsteps == 8 + 8 + 16 + 16
+
+        for epoch in range(2):
+            instances = np.zeros(ntau)
+            for istep in range(dataloader.nsteps):
+                x, y, tau, x_0 = next(dataloader)
+                assert x.shape[0] == len(tau)
+                assert x == pytest.approx(y + 1)
+                instances[tau] += 1
+            assert np.all(instances == 4)
+
+    os.remove(dummy_fname)
+
 class _CountingFile:
     """Wraps an h5py.File and counts top-level __getitem__ calls, so tests can
     check how many times raw event data was actually read off disk."""
@@ -115,6 +141,7 @@ def test_train():
             dataloader = dl_class(fin, "training", **kwargs)
 
             train(dataloader, model, loss_fn, optimizer, device)
+            train(dataloader, model, loss_fn, optimizer, device, amp_dtype=torch.bfloat16)
 
     os.remove(dummy_fname)
 

@@ -87,29 +87,45 @@ class BatchedDataLoader(BaseDataLoader):
         hit_budget : int | None = None,
         shuffle : bool = True
     ):
+        """
+        Iterator over batches of diffusion timesteps, each batch drawn from a single event.
+
+        Parameters
+        ----------
+        infile : h5py.File
+            File object from which to read
+        key : str
+            Overall dataset key, e.g. "training", "validation", with which to index infile
+        batch_size : int, optional
+            Number of diffusion timesteps per batch, for every event. Must divide the number of diffusion steps
+        hit_budget : int, optional
+            Instead of a fixed batch_size, choose per event the largest batch size (a divisor of the number
+            of diffusion steps below its square root) such that batch size * nhits <= hit_budget, or 1 if
+            none fits. Bounds memory use on events with many hits. Takes precedence over batch_size
+        shuffle : bool = True
+            Whether to shuffle the batches when iterating or return in order
+        """
         if batch_size is None and hit_budget is None:
             raise ValueError("One of batch_size or hit_budget must be provided")
         super().__init__(infile, key, shuffle)
 
-        if batch_size is None:
+        if hit_budget is not None:
             possible_factors = np.arange(1, round(np.sqrt(self.ntau)))
             self.ntau_factors = possible_factors[self.ntau % possible_factors == 0]
-        else:
-            if self.ntau % batch_size != 0:
-                raise ValueError("Number of diffusion steps must be divisible by batch_size")
+        elif self.ntau % batch_size != 0:
+            raise ValueError("Number of diffusion steps must be divisible by batch_size")
 
         self.batch_size_per_event = {}
         self.nhits_per_event = []
         for event_id in self.event_ids:
             nhits = len(infile[key + "/" + event_id][0])
             self.nhits_per_event.append(nhits)
-            
-            if batch_size is not None:
+
+            if hit_budget is None:
                 self.batch_size_per_event[event_id] = batch_size
             else:
-                possible_batch_sizes = self.ntau_factors * infile[self.key + "/" + event_id].shape[1]
-                valid_batch_sizes = possible_batch_sizes[possible_batch_sizes <= hit_budget]
-                self.batch_size_per_event[event_id] = 1 if valid_batch_sizes.shape[0] == 0 else valid_batch_sizes[-1]
+                valid_batch_sizes = self.ntau_factors[self.ntau_factors * nhits <= hit_budget]
+                self.batch_size_per_event[event_id] = 1 if valid_batch_sizes.shape[0] == 0 else int(valid_batch_sizes[-1])
 
         self.nsteps = 0
         for event_id in self.batch_size_per_event:
@@ -156,4 +172,5 @@ class BatchedDataLoader(BaseDataLoader):
             self.cached_event_id = event_id
         event = self.cached_event
         x_0 = torch.from_numpy(event[0]).to(dtype=torch.float32)
-        return torch.from_numpy(event[batch_taus + 1]).to(dtype=torch.float32), torch.from_numpy(event[batch_taus]).to(dtype=torch.float32), batch_taus, x_0
+        # Index with numpy arrays: numpy treats a one-element tensor as a scalar index, which would drop the batch dimension
+        return torch.from_numpy(event[batch_taus.numpy() + 1]).to(dtype=torch.float32), torch.from_numpy(event[batch_taus.numpy()]).to(dtype=torch.float32), batch_taus, x_0

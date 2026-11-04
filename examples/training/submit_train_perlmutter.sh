@@ -93,7 +93,7 @@ cd "$REPO/examples/training"
 mkdir -p logs
 
 status=0
-while read -r data config tag schedule extra; do
+while read -r data config tag schedule extra || [[ -n $data ]]; do
     [[ -z $data || $data == \#* ]] && continue
     is_setting "$data" "$config" && continue
     if [[ -z $schedule || -n $extra ]]; then

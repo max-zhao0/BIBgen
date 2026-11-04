@@ -60,8 +60,10 @@ class FourierEncoding(nn.Module):
             self.frequency_table = nn.Parameter(data=initial_frequencies)
 
     def forward(self, x : torch.Tensor) -> torch.Tensor:
-        frequencies = torch.exp(self.frequency_table) if self.log_frequency else self.frequency_table
-        thetas = x.unsqueeze(-1) @ frequencies
+        # Phases are large (frequency * coordinate), so keep them in float32 even under autocast
+        with torch.autocast(x.device.type, enabled=False):
+            frequencies = torch.exp(self.frequency_table) if self.log_frequency else self.frequency_table
+            thetas = x.float().unsqueeze(-1) @ frequencies
         sin_elems = torch.sin(thetas)
         cos_elems = torch.cos(thetas)
         return torch.cat((sin_elems, cos_elems), dim=-1)
@@ -104,7 +106,9 @@ class PositionalEncoding(nn.Module):
         self.register_buffer("frequency_table", frequency_table.unsqueeze(0))
 
     def forward(self, x : torch.Tensor) -> torch.Tensor:
-        thetas = x.unsqueeze(-1) @ self.frequency_table
+        # Phases are large (frequency * coordinate), so keep them in float32 even under autocast
+        with torch.autocast(x.device.type, enabled=False):
+            thetas = x.float().unsqueeze(-1) @ self.frequency_table
         sin_elems = torch.sin(thetas)
         cos_elems = torch.cos(thetas)
         return torch.cat((sin_elems, cos_elems), dim=-1)
@@ -165,7 +169,9 @@ class GaussianFourierFeatures(nn.Module):
         self.register_buffer("frequency_table", frequency_table)
 
     def forward(self, x : torch.Tensor) -> torch.Tensor:
-        thetas = x @ self.frequency_table.T
+        # Phases are large (frequency * coordinate), so keep them in float32 even under autocast
+        with torch.autocast(x.device.type, enabled=False):
+            thetas = x.float() @ self.frequency_table.T
         sin_elems = torch.sin(thetas)
         cos_elems = torch.cos(thetas)
         return torch.cat((sin_elems, cos_elems), dim=-1)

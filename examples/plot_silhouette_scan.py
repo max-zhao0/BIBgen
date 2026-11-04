@@ -50,6 +50,7 @@ def main(args):
 
 if __name__ == "__main__":
     # uv run plot_silhouette_scan.py /ospool/uc-shared/project/futurecolliders/rosep8/raw_cyl_phipi4_large_logE.hdf5 generation/v13_like.hdf5,Deepsets generation/v12_like.hdf5,MLP
+    # uv run plot_silhouette_scan.py /global/cfs/cdirs/m5197/maxzhao/BIBgen_data/raw_cyl_phipi4_large_logE.hdf5 /global/cfs/cdirs/m5197/maxzhao/BIBgen_data/v13_like.hdf5,MLP /global/cfs/cdirs/m5197/maxzhao/BIBgen_data/v14_like.hdf5,SGCNN
     parser = argparse.ArgumentParser()
     parser.add_argument("mc_file")
     parser.add_argument("gen_files", nargs="+", help="One or more <path.hdf5>,<name> entries; name is the legend label")

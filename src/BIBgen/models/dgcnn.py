@@ -4,6 +4,7 @@ from collections import OrderedDict
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch_cluster import knn as cluster_knn
 
 from BIBgen.models import common
@@ -58,35 +59,49 @@ class EdgeConvBlock(nn.Module):
         self.modulation = nn.Linear(conditional_size, 2*input_size)
         self.glob = nn.Linear(output_size, output_size)
 
-    def knn(self, coords : torch.Tensor, input_set : torch.Tensor):
+    @torch.no_grad()
+    def knn(self, coords : torch.Tensor):
         """
-        Find k nearest neighbors for each point.
+        Find k nearest neighbors for each point. Non-differentiable.
 
         Parameters
         ----------
         coords : torch.Tensor
             Coordinates to determine neighbors with shape (nbatch, nhits, n_coords)
-        input_set : torch.Tensor
-            Vectors to output corresponding to neighbors found based on coords. With shape (nbatch, nhits, input_size)
+
+        Returns
+        -------
+        indices : torch.Tensor
+            Indices of each point's neighbors within its event, with shape (nbatch, nhits, n_neighbors)
+        """
+        nbatch, nhits, ncoords = coords.shape
+        flat = coords.reshape(nbatch * nhits, ncoords).float()
+        batch = torch.arange(nbatch, device=coords.device).repeat_interleave(nhits)
+        _, col = cluster_knn(flat, flat, self.k, batch, batch)  # rows come grouped per query, k each
+        return (col - batch[col] * nhits).view(nbatch, nhits, self.k)
+
+    @staticmethod
+    def gather_neighbors(features : torch.Tensor, indices : torch.Tensor):
+        """
+        Select each point's neighbors' features. Differentiable with respect to features.
+
+        Parameters
+        ----------
+        features : torch.Tensor
+            Per-point features with shape (nbatch, nhits, nfeatures)
+        indices : torch.Tensor
+            Neighbor indices from knn with shape (nbatch, nhits, n_neighbors)
 
         Returns
         -------
         neighbors : torch.Tensor
-            Vector of neighbors selected from input_set based on coords with shape (nbatch, nhits, n_neighbors, input_size)
+            Neighbor features with shape (nbatch, nhits, n_neighbors, nfeatures)
         """
-        # Only the neighbor search is non-differentiable; the gather must stay in the graph
-        with torch.no_grad():
-            nbatch, nhits, ncoords = coords.shape
-            flat = coords.reshape(nbatch * nhits, ncoords).float()
-            batch = torch.arange(nbatch, device=coords.device).repeat_interleave(nhits)
-            _, col = cluster_knn(flat, flat, self.k, batch, batch)  # rows come grouped per query, k each
-            indices = (col - batch[col] * nhits).view(nbatch, nhits, self.k)
+        nbatch, nhits, k = indices.shape
+        flat_indices = indices.reshape(nbatch, nhits * k, 1).expand(-1, -1, features.size(-1))
+        return torch.gather(features, 1, flat_indices).view(nbatch, nhits, k, -1)
 
-        nbatch, nhits, _ = indices.shape
-        flat_indices = indices.reshape(nbatch, nhits * self.k, 1).expand(-1, -1, input_set.size(-1))
-        return torch.gather(input_set, 1, flat_indices).view(nbatch, nhits, self.k, -1)
-
-    def forward(self, input_set : torch.Tensor, conditional : torch.Tensor):
+    def forward(self, input_set : torch.Tensor, conditional : torch.Tensor, indices : torch.Tensor | None = None):
         """
         Runs forward pass of EdgeConv block
 
@@ -96,31 +111,44 @@ class EdgeConvBlock(nn.Module):
             Batched input set with shape (nbatch, nhits, input_size)
         conditional : torch.Tensor
             Conditional tensor with shape (nbatch, conditional_size)
+        indices : torch.Tensor, optional
+            Neighbor indices with shape (nbatch, nhits, n_neighbors), e.g. returned by a previous block.
+            If provided, used instead of running k-nn
 
         Returns
         -------
         output_set : torch.Tensor
+            Output set with shape (nbatch, nhits, output_size)
+        indices : torch.Tensor
+            Neighbor indices used, with shape (nbatch, nhits, n_neighbors)
         """
         scale, shift = self.modulation(conditional).unsqueeze(1).chunk(2, dim=-1) # (nbatch, 1, input_size)
         conditioned_input_set = self.norm(input_set) * (1 + scale) + shift # (nbatch, nhits, input_size)
 
-        # If std is provided, go back to physical coordinates to perform knn, assumed to be indices 1,2,3 of input_set
-        if self.std is None:
-            coordinates = input_set # (nbatch, nhits, input_size)
-        else:
-            raw_coords = self.std[1:] * input_set[...,1:4] # (nbatch, nhits, 3)
-            coordinates = raw_coords
-            if self.cyl:
-                coordinates += self.mu[1:]
-                coordinates[...,0] *= raw_coords[...,1]
-        neighbors = self.knn(coordinates, conditioned_input_set) # (nbatch, nhits, n_neighbors, input_size)
+        if indices is None:
+            # If std is provided, go back to physical coordinates to perform knn, assumed to be indices 1,2,3 of input_set
+            if self.std is None:
+                coordinates = input_set # (nbatch, nhits, input_size)
+            else:
+                raw_coords = self.std[1:] * input_set[...,1:4] # (nbatch, nhits, 3)
+                coordinates = raw_coords
+                if self.cyl:
+                    coordinates += self.mu[1:]
+                    coordinates[...,0] *= raw_coords[...,1]
+            indices = self.knn(coordinates) # (nbatch, nhits, n_neighbors)
 
-        condition_input_set_projected = conditioned_input_set.unsqueeze(2).expand(-1, -1, self.k, -1) # (nbatch, nhits, n_neighbors, input_size)
-        edge_input = torch.cat([condition_input_set_projected, neighbors - condition_input_set_projected], dim=3) # (nbatch, nhits, n_neighbors, 2*input_size)
-        output_set = self.edge(edge_input).mean(dim=2) # (nbatch, nhits, output_size)
+        # The edge MLP's first layer acts on [x_i, x_j - x_i], which is W_i x_i + W_j (x_j - x_i) + b
+        # = (W_i - W_j) x_i + W_j x_j + b. Applying both terms per point and gathering only the second
+        # avoids materializing the (nbatch, nhits, n_neighbors, 2*input_size) edge features.
+        first_layer = self.edge.hidden0
+        w_center, w_neighbor = first_layer.weight.chunk(2, dim=1) # (output_size, input_size) each
+        center_term = F.linear(conditioned_input_set, w_center - w_neighbor, first_layer.bias) # (nbatch, nhits, output_size)
+        neighbor_term = F.linear(conditioned_input_set, w_neighbor) # (nbatch, nhits, output_size)
+        edge_hidden = center_term.unsqueeze(2) + self.gather_neighbors(neighbor_term, indices) # (nbatch, nhits, n_neighbors, output_size)
+        output_set = self.edge[1:](edge_hidden).mean(dim=2) # (nbatch, nhits, output_size)
         
         global_context = self.glob(output_set.mean(dim=1)) # (nbatch, output_size)
-        return output_set + global_context.unsqueeze(1) # (nbatch, nhits, output_size)
+        return output_set + global_context.unsqueeze(1), indices # (nbatch, nhits, output_size), (nbatch, nhits, n_neighbors)
 
 class DGCNNDenoiser(nn.Module):
     def __init__(self,
@@ -142,6 +170,7 @@ class DGCNNDenoiser(nn.Module):
         pos_encoding_seed : int | None = None,
         nhits_normalization : int = 9_000,
         cylindrical : bool = True,
+        static_graph : bool = False,
         n_timesteps : int | None = None,
     ):
         """
@@ -189,6 +218,9 @@ class DGCNNDenoiser(nn.Module):
             Number of hits to normalize the number of hits feature, defaults to 9000
         cylindrical : bool
             Whether the coordinates are cylindrical. If so, run k-nn with (s * phi, s, z). Otherwise, use directly (1, 2, 3).
+        static_graph : bool
+            If True, run k-nn once, in physical space in the first EdgeConv block, and reuse those neighbors in every
+            later block. Much cheaper than the default dynamic graph, which reruns k-nn on each block's input features
         n_timesteps : int, optional
             Completely unused
 
@@ -200,6 +232,7 @@ class DGCNNDenoiser(nn.Module):
         super().__init__()
         self.tau_encoding = common.PositionalEncoding(tau_encoding_dimension, tau_encoding_scale)
         self.nhits_norm = nhits_normalization
+        self.static_graph = static_graph
 
         if pos_encoding_kind not in {"none", "positional", "gaussian"}:
             raise ValueError('Unknown positional encoding type. Must be "none", "positional", or "gaussian".')
@@ -310,12 +343,15 @@ class DGCNNDenoiser(nn.Module):
             points = torch.cat([input_set, self.pos_encoding(input_set[...,1:4])], dim=2) # (nbatch, nhits, 4 + pos_encoding_dimension)
 
         edgeconv_outputs = []
+        indices = None # With a static graph, the first block's neighbors are reused by all later blocks
         for block in self.double_blocks_stack.values():
-            points = block(points, conditional) # (nbatch, nhits, hidden_layer_size)
+            points, block_indices = block(points, conditional, indices) # (nbatch, nhits, hidden_layer_size)
             edgeconv_outputs.append(points)
+            indices = block_indices if self.static_graph else None
         for block in self.single_blocks_stack.values():
-            points = block(points, conditional) # (nbatch, nhits, hidden_layer_size)
+            points, block_indices = block(points, conditional, indices) # (nbatch, nhits, hidden_layer_size)
             edgeconv_outputs.append(points)
+            indices = block_indices if self.static_graph else None
 
         extraction_input = torch.cat(edgeconv_outputs, dim=2) # (nbatch, nhits, (n_double_blocks + n_single_blocks) * hidden_layer_size)
         epsilon = self.extraction_block(extraction_input) # (nbatch, nhits, 4)

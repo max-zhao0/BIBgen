@@ -16,7 +16,7 @@ def train(
     loss_fn : Callable,
     optimizer : torch.optim.Optimizer,
     device : torch.device,
-    scaler : torch.amp.GradScaler | None = None,
+    amp_dtype : torch.dtype | None = None,
     max_steps_diagnostics : int = 0
 ):
     """
@@ -34,6 +34,9 @@ def train(
         Optimizer for gradient descent
     device : torch.device
         device on which to perform, usually torch.device("cuda") or torch.device("cpu")
+    amp_dtype : torch.dtype, optional
+        If given (torch.bfloat16 or torch.float16), run the forward pass under autocast with this dtype.
+        float16 also uses a GradScaler; bfloat16 has float32's range and needs none
     max_steps_diagnostics : int
         Maximum number of steps to print diagnostics
 
@@ -42,34 +45,26 @@ def train(
     loss : float
         Training loss on the final iteration
     """
-    # assert scaler is not None or device.type != "cuda"
+    scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
     model.train()
-    grad_norm = None
     for istep in range(dataloader.nsteps):
         X, y, tau, x_0 = next(dataloader)
         X, y, tau, x_0 = X.to(device), y.to(device), tau.to(device), x_0.to(device)
         optimizer.zero_grad(set_to_none=True)
 
-        # Compute prediction error
-        if scaler is not None:
-            with torch.autocast(device_type='cuda', dtype=torch.float16):
-                pred = model(X, tau)
-                loss = loss_fn(pred, X, y, tau, x_0)
-        else:
+        # Compute prediction error; the loss itself stays in float32
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             pred = model(X, tau)
-            loss = loss_fn(pred, X, y, tau, x_0)
+        loss = loss_fn(pred, X, y, tau, x_0)
 
         # Backpropagation
         try:
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                if istep < max_steps_diagnostics:
-                    log_per_layer_grads(model)
-                optimizer.step()
+            scaler.scale(loss).backward()
+            if istep < max_steps_diagnostics:
+                scaler.unscale_(optimizer)
+                log_per_layer_grads(model)
+            scaler.step(optimizer)
+            scaler.update()
         except torch.cuda.OutOfMemoryError:
             print("Failed step {}, cuda out of memory".format(istep))
             print("X.size() : {}, y.size() : {}".format(X.size(), y.size()))
@@ -81,7 +76,7 @@ def train(
 
     return loss.item()
 
-def evaluate(dataloader : BaseDataLoader, model : torch.nn.Module, loss_fn : Callable, device : torch.device):
+def evaluate(dataloader : BaseDataLoader, model : torch.nn.Module, loss_fn : Callable, device : torch.device, amp_dtype : torch.dtype | None = None):
     """
     Parameters
     ----------
@@ -93,6 +88,8 @@ def evaluate(dataloader : BaseDataLoader, model : torch.nn.Module, loss_fn : Cal
         loss function to be called directly on model output, i.e. loss_fn(pred, X, y, tau, x_0) instead of loss_fn(mu, std, y)
     device : torch.device
         device on which to perform, usually torch.device("cuda") or torch.device("cpu")
+    amp_dtype : torch.dtype, optional
+        If given, run the forward pass under autocast with this dtype
 
     Returns
     -------
@@ -106,7 +103,8 @@ def evaluate(dataloader : BaseDataLoader, model : torch.nn.Module, loss_fn : Cal
         for istep in range(dataloader.nsteps):
             X, y, tau, x_0 = next(dataloader)
             X, y, tau, x_0 = X.to(device), y.to(device), tau.to(device), x_0.to(device)
-            pred = model(X, tau)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                pred = model(X, tau)
             test_loss += loss_fn(pred, X, y, tau, x_0).item()
 
             if not np.isfinite(test_loss):

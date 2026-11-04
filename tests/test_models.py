@@ -261,3 +261,76 @@ def test_EquivariantDenoiser_predict_variances_batched():
     assert mu.size() == torch.Size((5, 24, 4))
     assert var.size() == torch.Size((5, 24, 4))
     assert (var.detach() >= 0).all()
+@pytest.mark.parametrize("n_hidden_layers", [0, 1])
+def test_EdgeConvBlock_matches_concatenated_edge_features(n_hidden_layers):
+    from BIBgen.models.dgcnn import EdgeConvBlock
+    torch.manual_seed(0)
+    block = EdgeConvBlock(6, 8, n_hidden_layers=n_hidden_layers, conditional_size=3, n_neighbors=4)
+    input_set, conditional = torch.randn(2, 30, 6), torch.randn(2, 3)
+
+    # Reference: the edge MLP applied directly to [x_i, x_j - x_i]
+    scale, shift = block.modulation(conditional).unsqueeze(1).chunk(2, dim=-1)
+    conditioned = block.norm(input_set) * (1 + scale) + shift
+    neighbors = block.gather_neighbors(conditioned, block.knn(input_set))
+    center = conditioned.unsqueeze(2).expand_as(neighbors)
+    output_set = block.edge(torch.cat([center, neighbors - center], dim=3)).mean(dim=2)
+    expected = output_set + block.glob(output_set.mean(dim=1)).unsqueeze(1)
+
+    output_set, indices = block(input_set, conditional)
+    assert torch.allclose(output_set, expected, atol=1e-6)
+    assert torch.equal(indices, block.knn(input_set))
+
+def make_tiny_DGCNNDenoiser(**kwargs):
+    torch.manual_seed(0)
+    return DGCNNDenoiser(
+        tau_encoding_dimension = 8, tau_encoding_scale = 0.01,
+        pos_encoding_kind = "gaussian", pos_encoding_dimension = 8,
+        pos1_encoding_scale = 4.0, pos2_encoding_scale = 4.0, pos3_encoding_scale = 0.0625,
+        n_double_blocks = 2, n_single_blocks = 1, hidden_layer_size = 16,
+        n_hidden_extraction_layers = 1, extraction_layer_size = 16,
+        mu = torch.zeros(4), std = torch.ones(4), n_neighbors = 4, pos_encoding_seed = 0,
+        **kwargs
+    )
+
+@pytest.mark.parametrize("static_graph", [False, True])
+def test_DGCNNDenoiser_knn_calls(static_graph):
+    from BIBgen.models.dgcnn import EdgeConvBlock
+    model = make_tiny_DGCNNDenoiser(static_graph=static_graph)
+    knn_inputs = []
+    original_knn = EdgeConvBlock.knn
+    def recording_knn(self, coords):
+        knn_inputs.append(coords.clone())
+        return original_knn(self, coords)
+
+    EdgeConvBlock.knn = recording_knn
+    try:
+        output_set = model(torch.randn(2, 30, 4), torch.tensor([3, 7]))
+    finally:
+        EdgeConvBlock.knn = original_knn
+    assert output_set.size() == torch.Size((2, 30, 4))
+    # The static graph runs only the first block's 3-d physical k-nn; the dynamic graph reruns it per block
+    assert len(knn_inputs) == (1 if static_graph else 3)
+    assert knn_inputs[0].shape[-1] == 3
+
+def test_DGCNNDenoiser_autocast():
+    model = make_tiny_DGCNNDenoiser()
+    input_set, tau = torch.randn(2, 30, 4), torch.tensor([3, 7])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        output_set = model(input_set, tau)
+    assert output_set.dtype == torch.float32
+    assert output_set.size() == input_set.size()
+    output_set.sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+
+def test_encodings_stay_float32_under_autocast():
+    x = torch.rand(5, 3) * 100
+    for encoding, encoding_input in (
+        (PositionalEncoding(8, scale=4.0), x[:, 0]),
+        (FourierEncoding(8), x[:, 0]),
+        (GaussianFourierFeatures(8, input_dim=3, scales=4.0, seed=0), x),
+    ):
+        expected = encoding(encoding_input)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            encoded = encoding(encoding_input)
+        assert encoded.dtype == torch.float32
+        assert torch.allclose(encoded, expected)

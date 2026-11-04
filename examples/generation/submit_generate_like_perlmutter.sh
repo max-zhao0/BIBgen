@@ -101,7 +101,7 @@ has_dependency=0
 for opt in "$@"; do [[ $opt == --dependency* || $opt == -d* ]] && has_dependency=1; done
 
 status=0
-while read -r config tag schedule extra; do
+while read -r config tag schedule extra || [[ -n $config ]]; do
     [[ -z $config || $config == \#* ]] && continue
     is_setting "$config" "$tag" && continue
     if [[ -z $schedule || -n $extra ]]; then

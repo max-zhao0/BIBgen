@@ -39,7 +39,7 @@ set -euo pipefail
 : "${REPO:?REPO (path to the BIBgen checkout to run) is not set}"
 DATA_DIR=${DATA_DIR:-$REPO/data}
 OUT_DIR=${OUT_DIR:-$REPO/examples/training}
-EPOCHS=${EPOCHS:-151}
+EPOCHS=${EPOCHS:-101}
 BATCH_SIZE=${BATCH_SIZE:-5}
 TRAIN_ARGS=${TRAIN_ARGS:-}
 
@@ -67,6 +67,6 @@ cd "$OUT_DIR"
 srun -n 1 -c 32 --cpu-bind=cores -G 1 --gpu-bind=none \
     python "$REPO/examples/training/train.py" "$data_path" \
     "$REPO/config/noise_schedules/$SCHEDULE" "$REPO/config/models/$CONFIG" \
-    -e "$EPOCHS" -b "$BATCH_SIZE" -t "$TAG" $TRAIN_ARGS
+    -e "$EPOCHS" -b "$BATCH_SIZE" -t "$TAG" --hit-budget 1000000 --amp bf16 $TRAIN_ARGS
 
 echo "=== finished at $(date)"
