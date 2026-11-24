@@ -3,11 +3,11 @@ import numpy as np
 def eta_from_cylindrical(s: np.ndarray, z: np.ndarray) -> np.ndarray:
     """
     Compute pseudorapidity from cylindrical coordinates.
-    
+
     Args:
         s: Radial distance from beam axis
         z: Z-position along beam axis
-        
+
     Returns:
         Pseudorapidity eta
     """

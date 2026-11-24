@@ -9,7 +9,7 @@ class MaiaAxis:
     def __init__(self, outpath, **kwargs):
         fig, ax = plt.subplots()
         mh.label.exp_text(
-            "Muon Collider", 
+            "Muon Collider",
             "Simulation",
             "Internal",
             "MAIA Detector Concept",
