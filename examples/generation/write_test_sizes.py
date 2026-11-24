@@ -10,7 +10,11 @@ def main(args):
 
     outarr = []
     with h5py.File(inpath, "r") as fin:
-        for event_id in fin["test"].keys():
+        max_events = len(fin["test"].keys()) if args.nevents is None else args.nevents
+
+        for ievent, event_id in enumerate(fin["test"].keys()):
+            if ievent >= max_events:
+                break
             outarr.append([event_id, len(fin["test/" + event_id + "/tau0"])])
     
     np.savetxt(outpath, outarr, delimiter=",", fmt='%s')
@@ -23,4 +27,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Write out sizes of test events into a file.")
     parser.add_argument("raw_file", help="Preprocessed data before foward diffusion")
     parser.add_argument("-o", "--out", default="test_sizes.csv", help="Path to output as. Must be .csv")
+    parser.add_argument("-n", "--nevents", default=None, type=int, help="Maximum number of sizes to parse.")
     print("\nFinished with exit code:", main(parser.parse_args()))

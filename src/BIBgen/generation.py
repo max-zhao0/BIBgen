@@ -42,7 +42,8 @@ def generate_sphered(
     Returns
     -------
     event : torch.Tensor
-        The generated event with shape (n_members, 4)
+        The generated event with shape (n_members, n_features), where n_features is
+        read from ``model.n_features`` and defaults to 4 if the model does not define it
 
     Raises
     ------
@@ -52,7 +53,8 @@ def generate_sphered(
         If variances predicted by model become non-finite
     """
     model = model.to(device)
-    current_event = torch.normal(mean=0, std=1, size=(n_members, 4), device=device)
+    n_features = getattr(model, "n_features", 4)
+    current_event = torch.normal(mean=0, std=1, size=(n_members, n_features), device=device)
     if verbosity >= 1:
         print("White noise:", current_event[:10])
 

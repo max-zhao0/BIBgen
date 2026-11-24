@@ -160,3 +160,90 @@ class EquivariantDenoiser(nn.Module):
             return input_set + delta, variances
 
         return input_set + out
+
+
+class ToyDenoiser(nn.Module):
+    n_features = 2 # read by BIBgen.generation.generate_sphered
+
+    def __init__(self,
+        n_timesteps : int,
+        tau_encoding_dimension : int,
+        hidden_layer_size : int,
+        n_hidden_layers : int,
+        nhits_normalization : int = 50,
+        predict_variances : bool = False,
+    ):
+        """
+        Simplified EquivariantDenoiser for 2D toy data (see BIBgen.toys),
+        where each hit is just two position coordinates with no energy.
+
+        Parameters
+        ----------
+        n_timesteps : int
+            Number of diffusion time steps
+        tau_encoding_dimension : int
+            Number of dimensions to encode diffusion time
+        hidden_layer_size : int
+            Size of hidden equivariant layers in prediction tower
+        n_hidden_layers : int
+            Number of hidden layers in prediction towers
+        nhits_normalization : int
+            Number to divide the number of hits before it goes in as a feature
+        predict_variances : bool
+            If True, also predict a per-coordinate variance for each hit
+        """
+        super().__init__()
+
+        self.n_timesteps = n_timesteps
+        self.nhits_norm = nhits_normalization
+        self.predict_variances = predict_variances
+
+        self.tau_encoding = common.FourierEncoding(tau_encoding_dimension)
+        encoding_size = tau_encoding_dimension + 2 + 1
+
+        equivariant_layers = [
+            ("hidden0", EquivariantLayer(encoding_size, hidden_layer_size)),
+            ("activation0", nn.ReLU())
+        ]
+        for ihidden in range(1, n_hidden_layers):
+            equivariant_layers += [
+                ("hidden{}".format(ihidden), EquivariantLayer(hidden_layer_size, hidden_layer_size)),
+                ("activation{}".format(ihidden), nn.ReLU())
+            ]
+
+        output_size = 2 * 2 if self.predict_variances else 2
+        equivariant_layers.append(("prediction_output", EquivariantLayer(hidden_layer_size, output_size, initialize_zero=True)))
+
+        self.prediction_tower = nn.Sequential(OrderedDict(equivariant_layers))
+
+    def forward(self, input_set : torch.Tensor, tau : torch.Tensor):
+        """
+        Parameters
+        ----------
+        input_set : torch.Tensor
+            Noised hits with shape (n_batch, n_hits, 2) or (n_hits, 2)
+        tau : torch.Tensor
+            Diffusion time step with shape (n_batch,) or scalar
+
+        Returns
+        -------
+        prediction : torch.Tensor
+            Same shape as input_set. If predict_variances, a tuple of
+            (prediction, variances) with matching shapes.
+        """
+        nhits = input_set.shape[-2]
+
+        tau_encoded = self.tau_encoding(tau / self.n_timesteps)
+        tau_encoded = tau_encoded.unsqueeze(-2).expand(*tau_encoded.shape[:-1], nhits, -1)
+
+        nhits_feature = torch.log(input_set.new_full((*input_set.shape[:-1], 1), nhits / self.nhits_norm + 1))
+
+        encoded_set = torch.cat([tau_encoded, input_set, nhits_feature], axis=-1)
+        out = self.prediction_tower(encoded_set)
+
+        if self.predict_variances:
+            delta = out[...,:2]
+            variances = torch.nn.functional.softplus(out[..., 2:])
+            return input_set + delta, variances
+
+        return input_set + out

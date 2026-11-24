@@ -1,0 +1,8 @@
+{
+  "name": "ToyDenoiser",
+  "hyperparameters": {
+    "tau_encoding_dimension": 32,
+    "hidden_layer_size": 128,
+    "n_hidden_layers": 4
+  }
+}

@@ -23,7 +23,7 @@
 #SBATCH --qos=shared
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=32
 #SBATCH --gpus-per-task=1
 #SBATCH --time=06:00:00
 
@@ -34,7 +34,7 @@ set -euo pipefail
 : "${REPO:?REPO (path to the BIBgen checkout to run) is not set}"
 MODEL_DIR=${MODEL_DIR:-$REPO/examples/training}
 OUT_DIR=${OUT_DIR:-$REPO/examples/generation}
-SIZES=${SIZES:-$REPO/examples/generation/test_sizes_large.csv}
+SIZES=${SIZES:-$REPO/examples/generation/toys_test_sizes_100k.csv}
 GENERATE_ARGS=${GENERATE_ARGS:-}
 
 : "${CONFIG:?CONFIG (model json in config/models/) is not set}"

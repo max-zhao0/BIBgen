@@ -40,7 +40,7 @@ set -euo pipefail
 DATA_DIR=${DATA_DIR:-$REPO/data}
 OUT_DIR=${OUT_DIR:-$REPO/examples/training}
 EPOCHS=${EPOCHS:-151}
-BATCH_SIZE=${BATCH_SIZE:-5}
+BATCH_SIZE=${BATCH_SIZE:-100}
 TRAIN_ARGS=${TRAIN_ARGS:-}
 
 : "${DATA:?DATA (diffused hdf5, name in DATA_DIR or a path) is not set}"

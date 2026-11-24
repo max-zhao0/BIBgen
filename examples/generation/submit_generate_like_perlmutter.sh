@@ -73,7 +73,7 @@ if [[ $REPO != "$(realpath "$here/../..")" ]]; then
 fi
 MODEL_DIR=${MODEL_DIR:-$REPO/examples/training}
 OUT_DIR=${OUT_DIR:-$REPO/examples/generation}
-SIZES=${SIZES:-$REPO/examples/generation/test_sizes_large.csv}
+SIZES=${SIZES:-$REPO/examples/generation/toys_test_sizes_100k.csv}
 export REPO MODEL_DIR OUT_DIR SIZES
 
 mail_opts=()

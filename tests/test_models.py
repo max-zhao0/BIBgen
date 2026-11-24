@@ -118,3 +118,32 @@ def test_EquivariantDenoiser_predict_variances_batched():
     assert mu.size() == torch.Size((5, 24, 4))
     assert var.size() == torch.Size((5, 24, 4))
     assert (var.detach() >= 0).all()
+def test_ToyDenoiser():
+    model = ToyDenoiser(n_timesteps=25, tau_encoding_dimension=8, hidden_layer_size=32, n_hidden_layers=2)
+
+    tau = torch.tensor([12, 13, 14, 15, 16])
+    input_set = torch.rand((5, 24, 2))
+    output_set = model(input_set, tau=tau).detach()
+    assert output_set.size() == torch.Size((5, 24, 2))
+
+    expected_output = torch.stack([model(x, tau=t) for x, t in zip(input_set, tau)]).detach()
+    assert output_set.numpy() == pytest.approx(expected_output.numpy(), abs=1e-6)
+
+    transpose_idx = torch.randperm(24)
+    transposed_output_set = model(input_set[:, transpose_idx], tau).detach()
+    assert output_set[:, transpose_idx].numpy() == pytest.approx(transposed_output_set.numpy(), abs=1e-4)
+
+def test_ToyDenoiser_predict_variances():
+    model = ToyDenoiser(n_timesteps=25, tau_encoding_dimension=8, hidden_layer_size=32, n_hidden_layers=2, predict_variances=True)
+
+    mu, variances = model(torch.rand((24, 2)), tau=torch.tensor(12))
+    assert mu.size() == torch.Size((24, 2))
+    assert variances.size() == torch.Size((24, 2))
+    assert (variances > 0).all()
+
+def test_ToyDenoiser_generation():
+    from BIBgen.generation import generate_sphered
+
+    model = ToyDenoiser(n_timesteps=5, tau_encoding_dimension=8, hidden_layer_size=16, n_hidden_layers=1)
+    event = generate_sphered(model, 13, torch.device("cpu"), schedule=torch.full((5,), 0.1))
+    assert event.size() == torch.Size((13, 2))
