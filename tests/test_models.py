@@ -290,3 +290,35 @@ def test_ToyDenoiser_generation():
     model = ToyDenoiser(n_timesteps=5, tau_encoding_dimension=8, hidden_layer_size=16, n_hidden_layers=1)
     event = generate_sphered(model, 13, torch.device("cpu"), schedule=torch.full((5,), 0.1))
     assert event.size() == torch.Size((13, 2))
+
+@pytest.mark.parametrize("kind,scale", [("positional", 10.0), ("positional", (5.0, 20.0)), ("gaussian", 10.0), ("gaussian", (0.5, 2.0))])
+def test_ToyDenoiser_position_encoding(kind, scale):
+    model = ToyDenoiser(n_timesteps=25, tau_encoding_dimension=8, hidden_layer_size=32, n_hidden_layers=2,
+                        position_encoding_kind=kind, position_encoding_dimension=8, position_encoding_scale=scale)
+    # zero-initialized output makes the model the identity at init, so perturb it to test equivariance
+    for p in model.prediction_tower.prediction_output.parameters():
+        torch.nn.init.normal_(p)
+
+    tau = torch.tensor([12, 13, 14])
+    input_set = torch.rand((3, 24, 2))
+    output_set = model(input_set, tau=tau).detach()
+    assert output_set.size() == torch.Size((3, 24, 2))
+
+    expected_output = torch.stack([model(x, tau=t) for x, t in zip(input_set, tau)]).detach()
+    assert output_set.numpy() == pytest.approx(expected_output.numpy(), abs=1e-5)
+
+    transpose_idx = torch.randperm(24)
+    transposed_output_set = model(input_set[:, transpose_idx], tau).detach()
+    assert output_set[:, transpose_idx].numpy() == pytest.approx(transposed_output_set.numpy(), abs=1e-4)
+
+    # fixed frequencies are buffers, so a fresh model loaded from the state dict must agree exactly
+    reloaded = ToyDenoiser(n_timesteps=25, tau_encoding_dimension=8, hidden_layer_size=32, n_hidden_layers=2,
+                           position_encoding_kind=kind, position_encoding_dimension=8, position_encoding_scale=scale)
+    reloaded.load_state_dict(model.state_dict())
+    assert torch.equal(reloaded(input_set, tau=tau), model(input_set, tau=tau))
+
+def test_ToyDenoiser_position_encoding_errors():
+    with pytest.raises(ValueError):
+        ToyDenoiser(25, 8, 32, 1, position_encoding_kind="learned")
+    with pytest.raises(ValueError):
+        ToyDenoiser(25, 8, 32, 1, position_encoding_kind="positional", position_encoding_scale=1.0)

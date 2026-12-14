@@ -20,7 +20,7 @@ def main(args):
 
 if __name__ == "__main__":
     # uv run examples/toys/display_toys.py /global/cfs/cdirs/m5197/maxzhao/BIBgen_data/raw_toys_100k.hdf5 -o plots/mc/ -f mc
-    # uv run examples/toys/display_toys.py examples/generation/
+    # uv run examples/toys/display_toys.py examples/generation/toys_v3_like.hdf5 -o plots/v3/
     parser = argparse.ArgumentParser()
     parser.add_argument("infile")
     parser.add_argument("-o", "--out", default="plots/")

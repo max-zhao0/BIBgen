@@ -1,0 +1,8 @@
+{
+  "max_nclusters": 15,
+  "max_nhits": 200,
+  "nevents": 1000,
+  "seed": 0,
+  "points_per_task": 100,
+  "ntasks": 30
+}

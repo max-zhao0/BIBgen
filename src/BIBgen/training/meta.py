@@ -51,7 +51,7 @@ def hyperoptimize(
     validation_loader : BaseDataLoader
         Loader for validation data
     loss_fn : Callable
-        Loss function called on model output as ``loss_fn(pred, y, tau)``
+        Loss function called on model output as ``loss_fn(pred, X, y, tau, x_0)``
     device : torch.device
         Device on which to train
     n_timesteps : int

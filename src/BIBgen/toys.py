@@ -20,6 +20,10 @@ def display_toy(event : np.typing.ArrayLike, outpath : str, fmt : str = "gen"):
         ax.set_ylim(-3, 3)
         ax.set_xlabel("{} generated".format("AI" if fmt == "gen" else "MC"))
 
-def null_silhouette(cluster_counts : list[int], hit_counts : list[hits], nevents_per_bin : int = 1000):
-
-    return None
+def null_silhouette(nclusters : int, nhits : int, nevents : int = 1000):
+    # The silhouette score needs 2 <= number of labels <= nsamples - 1
+    if not 2 <= nclusters <= nhits - 1:
+        return np.nan, np.nan
+    events = np.random.normal(size=(nevents,nhits,2))
+    scores = [silhouette_score(e, KMeans(n_clusters=nclusters, random_state=42).fit_predict(e)) for e in events]
+    return np.mean(scores), np.std(scores)

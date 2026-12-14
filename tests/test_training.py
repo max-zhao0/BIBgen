@@ -80,18 +80,17 @@ def test_BatchedDataLoader_caches_event_reads():
         counts_after_init = {path: counting_file.event_read_calls.get(path, 0) for path in event_paths}
         assert all(count >= 1 for count in counts_after_init.values())
 
-        for epoch in range(3):
+        nepochs = 3
+        for epoch in range(nepochs):
             for istep in range(dataloader.nsteps):
                 next(dataloader)
 
-        # Each event is visited nbatches(event_id) times per epoch (5 times/epoch
-        # here, x3 epochs = 15 visits total), but the cache is empty at __init__
-        # time, so __next__ should trigger exactly one more read per event (to
-        # populate the cache on first touch) regardless of epoch count -- every
-        # visit after that first one is served from the in-memory cache, not a
-        # fresh HDF5 read.
+        # Each event is visited nbatches(event_id) times per epoch (5 here), but its
+        # batches are served consecutively from a one-event cache, so each event is
+        # read from the file once per epoch rather than once per batch. Only one event
+        # is held at a time, so memory does not grow with the size of the dataset.
         for path in event_paths:
-            assert counting_file.event_read_calls.get(path, 0) == counts_after_init[path] + 1
+            assert counting_file.event_read_calls.get(path, 0) == counts_after_init[path] + nepochs
 
     os.remove(dummy_fname)
 
@@ -154,7 +153,7 @@ def run_tiny_hyperoptimize(storage, ntrials, timeout=None, loss_fn=None):
     dummy_fname, schedule = create_dummy_dataset(2, 10)
     gaussian_nll = GaussianNLLLoss()
     if loss_fn is None:
-        loss_fn = lambda pred, y, tau: gaussian_nll(pred, schedule[tau], y)
+        loss_fn = lambda pred, X, y, tau, x_0: gaussian_nll(pred, schedule[tau], y)
     with h5py.File(dummy_fname, "r") as fin:
         loader = BatchedDataLoader(fin, "training", batch_size=5)
         result = hyperoptimize(
@@ -171,7 +170,7 @@ def test_hyperoptimize_resumes_to_fixed_total(tmp_path):
     storage = "sqlite:///" + str(tmp_path / "study.db")
     schedule = torch.arange(1, 11) * 1e-3
     gaussian_nll = GaussianNLLLoss()
-    def slow_loss_fn(pred, y, tau):
+    def slow_loss_fn(pred, X, y, tau, x_0):
         # 8 calls per trial (4 training + 4 validation batches), so a trial takes ~0.8 s
         time.sleep(0.1)
         return gaussian_nll(pred, schedule[tau], y)
@@ -215,7 +214,7 @@ def test_hyperoptimize_counts_errored_trials(tmp_path):
     import optuna
     from optuna.trial import TrialState
 
-    def failing_loss_fn(pred, y, tau):
+    def failing_loss_fn(pred, X, y, tau, x_0):
         raise RuntimeError("Nonfinite test loss")
 
     storage = "sqlite:///" + str(tmp_path / "study.db")

@@ -3,6 +3,8 @@
   "hyperparameters": {
     "tau_encoding_dimension": 32,
     "hidden_layer_size": 128,
-    "n_hidden_layers": 4
+    "n_hidden_layers": 4,
+    "position_encoding_kind" : "gaussian",
+    "position_encoding_dimension" : 64
   }
 }

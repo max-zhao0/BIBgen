@@ -231,6 +231,10 @@ class ToyDenoiser(nn.Module):
         n_hidden_layers : int,
         nhits_normalization : int = 50,
         predict_variances : bool = False,
+        position_encoding_kind : str | None = None,
+        position_encoding_dimension : int = 32,
+        position_encoding_scale : float | Sequence[float] = 10.0,
+        position_encoding_seed : int | None = None,
     ):
         """
         Simplified EquivariantDenoiser for 2D toy data (see BIBgen.toys),
@@ -250,15 +254,51 @@ class ToyDenoiser(nn.Module):
             Number to divide the number of hits before it goes in as a feature
         predict_variances : bool
             If True, also predict a per-coordinate variance for each hit
+        position_encoding_kind : str, optional
+            Fourier encoding of (x, y) fed to the network in addition to the raw coordinates.
+            None (default) uses no encoding. "positional" encodes each axis independently with
+            fixed log-spaced frequencies (`common.PositionalEncoding`), giving
+            `2 * position_encoding_dimension` features. "gaussian" encodes (x, y) jointly with
+            fixed random frequencies (`common.GaussianFourierFeatures`), giving
+            `position_encoding_dimension` features.
+        position_encoding_dimension : int
+            Width of each encoder. Must be even.
+        position_encoding_scale : float or Sequence[float]
+            Frequency scale (sigma). A scalar is shared by x and y; a length-2 sequence gives
+            (sigma_x, sigma_y). For "positional" it must not be 1, since its frequencies are
+            `2*pi * scale ** (j / m)`, which are all equal to 2*pi when scale is 1.
+        position_encoding_seed : int, optional
+            Seeds the random frequency matrix of the "gaussian" encoding. The matrix is
+            saved in the state dict either way, so this only matters for reproducing a
+            model before training.
         """
         super().__init__()
 
         self.n_timesteps = n_timesteps
         self.nhits_norm = nhits_normalization
         self.predict_variances = predict_variances
+        self.position_encoding_kind = position_encoding_kind
+
+        if isinstance(position_encoding_scale, (int, float)):
+            position_encoding_scale = (position_encoding_scale,) * 2
+
+        if position_encoding_kind is None:
+            pos_size = 0
+        elif position_encoding_kind == "positional":
+            sigma_x, sigma_y = position_encoding_scale
+            if sigma_x == 1 or sigma_y == 1:
+                raise ValueError("position_encoding_scale of 1 makes every positional encoding frequency equal")
+            self.x_encoding = common.PositionalEncoding(position_encoding_dimension, scale=sigma_x)
+            self.y_encoding = common.PositionalEncoding(position_encoding_dimension, scale=sigma_y)
+            pos_size = 2 * position_encoding_dimension
+        elif position_encoding_kind == "gaussian":
+            self.xy_encoding = common.GaussianFourierFeatures(position_encoding_dimension, input_dim=2, scales=position_encoding_scale, seed=position_encoding_seed)
+            pos_size = position_encoding_dimension
+        else:
+            raise ValueError(f"Unknown position_encoding_kind: {position_encoding_kind!r}")
 
         self.tau_encoding = common.FourierEncoding(tau_encoding_dimension)
-        encoding_size = tau_encoding_dimension + 2 + 1
+        encoding_size = tau_encoding_dimension + 2 + 1 + pos_size
 
         equivariant_layers = [
             ("hidden0", EquivariantLayer(encoding_size, hidden_layer_size)),
@@ -297,7 +337,13 @@ class ToyDenoiser(nn.Module):
 
         nhits_feature = torch.log(input_set.new_full((*input_set.shape[:-1], 1), nhits / self.nhits_norm + 1))
 
-        encoded_set = torch.cat([tau_encoded, input_set, nhits_feature], axis=-1)
+        features = [tau_encoded, input_set, nhits_feature]
+        if self.position_encoding_kind == "positional":
+            features += [self.x_encoding(input_set[...,0]), self.y_encoding(input_set[...,1])]
+        elif self.position_encoding_kind == "gaussian":
+            features.append(self.xy_encoding(input_set))
+
+        encoded_set = torch.cat(features, axis=-1)
         out = self.prediction_tower(encoded_set)
 
         if self.predict_variances:
