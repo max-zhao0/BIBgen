@@ -36,10 +36,11 @@ def main(args):
 
     print(f"Writing generated BXs to {outpath}")
     with h5py.File(outpath, "w") as fout:
-        # Events are written in physical units: un-sphered, with E (not ln E) in GeV.
+        # Events are written in physical units: un-sphered, with E (not ln E) in GeV and t (not ln(1+t)) in ns.
         # plot_comparison.py reads these attributes to skip its own un-sphering.
         fout.attrs["sphered"] = False
         fout.attrs["log_energy"] = False
+        fout.attrs["log_time"] = False
 
         for ibx in range(nbxs):
             bx_id = "bx_{}".format(ibx)

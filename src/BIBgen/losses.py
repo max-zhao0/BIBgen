@@ -14,31 +14,56 @@ class GaussianNLLLoss(nn.Module):
     NLL loss assuming diagonal covariance.
     
     The model predicts:
-        - mu: mean of each hit (N, 4)
-        - variance: uncertainty in each component (N, 4)
+        - mu: mean of each hit (N, N_SCALAR_FEATURES)
+        - variance: uncertainty in each component (N, N_SCALAR_FEATURES)
     
     Loss is computed as -log P(actual | mu, variance) where P is Gaussian.
     """
     
-    def __init__(self, eps=1e-6):
+    def __init__(self, eps=1e-9, circular_std=None, circular_index=1):
+        """
+        Args:
+            circular_std: standard deviation used to normalize the circular feature (e.g.
+                the saved Sphering std for phi), or None if the data has no wrapped feature
+                (e.g. cartesian-coordinate training data, where column `circular_index` is
+                an unbounded x rather than an angle). Differences along `circular_index` are
+                measured in un-normalized (raw) units via this std, wrapped to (-pi, pi], then
+                re-normalized -- so e.g. a raw phi of 2*pi - 0.1 and 0.1 are treated as 0.2
+                apart rather than 2*pi - 0.2.
+            circular_index: feature index holding the wrapped angle, only used when
+                circular_std is not None. Default 1 matches the [energy, phi, s, z, time]
+                cylindrical feature layout (see features.py).
+        """
         super().__init__()
         self.eps = eps
-    
+        self.circular_std = circular_std
+        self.circular_index = circular_index
+
     def forward(self, mu, variance, actual):
         """
         Args:
-            mu: predicted means (N, 4)
-            variance: predicted variances (N, 4) 
-            actual: ground truth (N, 4)
-        
+            mu: predicted means (N, N_SCALAR_FEATURES)
+            variance: predicted variances (N, N_SCALAR_FEATURES)
+            actual: ground truth (N, N_SCALAR_FEATURES)
+
         Returns:
             mean loss over the batch
         """
         # Add small constant for stability
         variance = variance + self.eps
-        
+
+        diff = actual - mu
+        if self.circular_std is not None:
+            i = self.circular_index
+            raw_diff = diff[..., i] * self.circular_std
+            wrapped_raw_diff = torch.atan2(torch.sin(raw_diff), torch.cos(raw_diff))
+            diff = torch.cat(
+                [diff[..., :i], (wrapped_raw_diff / self.circular_std).unsqueeze(-1), diff[..., i + 1:]],
+                dim=-1,
+            )
+
         # (actual - mu)^2 / variance
-        squared_error = (actual - mu) ** 2
+        squared_error = diff ** 2
         if variance.shape != squared_error.shape:
             variance = variance.unsqueeze(-1).unsqueeze(-1).expand(*variance.shape, *squared_error.shape[-2:])
         normalized_error = (squared_error / variance)
@@ -48,7 +73,10 @@ class GaussianNLLLoss(nn.Module):
         
         # NLL = 0.5 * (log(2pi) + log(variance) + normalized_error)
         loss = 0.5 * (1.8378770664093453 + log_variance + normalized_error)
-        return loss.mean(dim=(1, 2)).sum(dim=0) if loss.dim() > 2 else loss.mean()
+        # Mean over the batch dimension (when present), not sum: a sum would make the loss --
+        # and therefore gradient magnitude -- scale with whatever batch size a given step happens
+        # to use, which varies enormously under BatchedDataLoader's hit_budget mode.
+        return loss.mean(dim=(1, 2)).mean(dim=0) if loss.dim() > 2 else loss.mean()
 
 
 class DecoupledGaussianNLLLoss(nn.Module):
@@ -66,9 +94,9 @@ class DecoupledGaussianNLLLoss(nn.Module):
     and vice versa, avoiding the double/conflicting-signal problem.
     """
 
-    def __init__(self, eps=1e-6, variance_loss_weight=1.0):
+    def __init__(self, eps=1e-6, variance_loss_weight=1.0, circular_std=None, circular_index=1):
         super().__init__()
-        self.nll = GaussianNLLLoss(eps=eps)
+        self.nll = GaussianNLLLoss(eps=eps, circular_std=circular_std, circular_index=circular_index)
         self.variance_loss_weight = variance_loss_weight
 
     def forward(self, mu, variance, actual):

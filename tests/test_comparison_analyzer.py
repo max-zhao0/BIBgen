@@ -18,6 +18,8 @@ var_range = {
     "z_range" : (-2800, 2800),
 }
 
+var_range_with_time = {**var_range, "time_range": (0, 15000)}
+
 def make_hits(n_hits, rng):
     """Sample hits that land inside var_range, so the 2D histograms are not empty."""
     s = rng.uniform(1850, 2200, n_hits)
@@ -39,6 +41,19 @@ def make_events(n_events, n_hits, rng):
             rng.uniform(-1.0, 1.0, n_hits),
             rng.uniform(1850, 2200, n_hits),
             rng.uniform(-2500, 2500, n_hits),
+        ])
+        for i in range(n_events)
+    }
+
+def make_events_with_time(n_events, n_hits, rng):
+    """Model-output style events: arrays of shape (n_hits, 5) holding [E, phi, s, z, time]."""
+    return {
+        f"evt_{i}": np.column_stack([
+            rng.exponential(0.001, n_hits),
+            rng.uniform(-1.0, 1.0, n_hits),
+            rng.uniform(1850, 2200, n_hits),
+            rng.uniform(-2500, 2500, n_hits),
+            rng.uniform(0, 15000, n_hits),
         ])
         for i in range(n_events)
     }
@@ -168,6 +183,105 @@ class TestComparisonAnalyzer:
         assert (Path(temp_dir) / "test_clustering.png").exists()
         assert (Path(temp_dir) / "test_clustering_ratio.png").exists()
 
+    def test_compute_wasserstein_nd_identical_is_near_zero(self, loaded_analyzer):
+        """Comparing a dataset against itself yields ~0 distance for a 2D pair (no subsampling, so the point sets match exactly)."""
+        d = loaded_analyzer.compute_wasserstein_nd("MC", "MC", ("eta", "phi"), max_samples=None)
+
+        assert d == pytest.approx(0.0, abs=1e-8)
+
+    def test_compute_wasserstein_nd_detects_shift(self, rng):
+        """A shifted eta-phi distribution gives a positive distance roughly matching the shift."""
+        analyzer = ComparisonAnalyzer(**var_range)
+        analyzer.load_hits("MC", make_hits(100, rng))
+
+        shifted = make_hits(100, rng)
+        shifted["phi"] = shifted["phi"] + 0.5
+        analyzer.load_hits("Shifted", shifted)
+
+        d = analyzer.compute_wasserstein_nd("MC", "Shifted", ("eta", "phi"), max_samples=50, rng=np.random.default_rng(0))
+
+        assert d > 0.1
+
+    def test_compute_wasserstein_nd_pairs(self, loaded_analyzer):
+        """compute_wasserstein_nd_pairs returns one distance per requested variable grouping."""
+        pairs = [("eta", "phi"), ("s", "z")]
+        result = loaded_analyzer.compute_wasserstein_nd_pairs("MC", "Generated", pairs, max_samples=30, seed=0)
+
+        assert set(result.keys()) == set(pairs)
+        assert all(v >= 0 for v in result.values())
+
+    def test_compute_wasserstein_nd_normalize_is_scale_invariant(self):
+        """
+        Rescaling a variable's raw values together with its configured range (e.g. as if z had been
+        recorded in a different unit) leaves the normalize=True distance unchanged, while the raw
+        (normalize=False) distance scales right along with it -- demonstrating that raw units are
+        unit-ambiguous for mixed-scale pairs like eta-z, and that normalization fixes this.
+        """
+        def hits(z, eta):
+            return {'energy': np.ones(5), 'phi': np.zeros(5), 's': np.full(5, 2000.0), 'z': z, 'eta': eta}
+
+        mc_eta = np.array([-1.0, -0.5, 0.0, 0.5, 1.0])
+        mc_z = np.array([-8.0, -4.0, 0.0, 4.0, 8.0])
+        gen_eta = mc_eta + 0.2
+        gen_z = mc_z + 1.0
+
+        base_range = {**var_range, "z_range": (-10.0, 10.0)}
+        analyzer = ComparisonAnalyzer(**base_range)
+        analyzer.load_hits("MC", hits(mc_z, mc_eta))
+        analyzer.load_hits("Gen", hits(gen_z, gen_eta))
+        d_norm = analyzer.compute_wasserstein_nd("MC", "Gen", ("eta", "z"), max_samples=None, normalize=True)
+        d_raw = analyzer.compute_wasserstein_nd("MC", "Gen", ("eta", "z"), max_samples=None, normalize=False)
+
+        scale = 1000.0
+        scaled_range = {**var_range, "z_range": (-10.0 * scale, 10.0 * scale)}
+        scaled_analyzer = ComparisonAnalyzer(**scaled_range)
+        scaled_analyzer.load_hits("MC", hits(mc_z * scale, mc_eta))
+        scaled_analyzer.load_hits("Gen", hits(gen_z * scale, gen_eta))
+        d_norm_scaled = scaled_analyzer.compute_wasserstein_nd("MC", "Gen", ("eta", "z"), max_samples=None, normalize=True)
+        d_raw_scaled = scaled_analyzer.compute_wasserstein_nd("MC", "Gen", ("eta", "z"), max_samples=None, normalize=False)
+
+        # normalize=True divides out the configured range, so rescaling z and z_range together changes nothing.
+        assert d_norm_scaled == pytest.approx(d_norm, rel=1e-6)
+        # normalize=False has no such protection: the same rescaling blows the raw distance up by ~`scale`,
+        # i.e. a change of *unit* alone moves the number by three orders of magnitude.
+        assert d_raw_scaled > 100 * d_raw
+
+    def test_compute_wasserstein_nd_normalize_requires_configured_range(self, rng):
+        """normalize=True on a variable with no configured range (time_range defaults to None) raises clearly."""
+        analyzer = ComparisonAnalyzer(**var_range)
+        events = make_events_with_time(1, 20, rng)
+        analyzer.load_from_dict("MC", events, is_sphered=False)
+        analyzer.load_from_dict("Generated", events, is_sphered=False)
+
+        with pytest.raises(ValueError, match="time_range"):
+            analyzer.compute_wasserstein_nd("MC", "Generated", ("eta", "time"), max_samples=None)
+
+    def test_compute_wasserstein_nd_raises_before_lp_overflow(self, loaded_analyzer, monkeypatch):
+        """Oversized (e.g. max_samples=None on real-size data) inputs raise a clear ValueError
+        instead of scipy.sparse's cryptic int32 OverflowError from inside wasserstein_distance_nd."""
+        import BIBgen.analysis.comparison_analyzer as comparison_analyzer_module
+        monkeypatch.setattr(comparison_analyzer_module, "_WASSERSTEIN_ND_MAX_PAIRS", 100)
+
+        with pytest.raises(ValueError, match="too large"):
+            loaded_analyzer.compute_wasserstein_nd("MC", "Generated", ("eta", "phi"), max_samples=None)
+
+    def test_compute_wasserstein_nd_ignores_non_finite_rows(self, temp_dir):
+        """Non-finite rows (e.g. NaN eta) are dropped rather than propagating to the LP."""
+        analyzer = ComparisonAnalyzer(**var_range, output_dir=temp_dir)
+        hits = {
+            'energy': np.array([1.0, 2.0, 3.0, 4.0]),
+            'phi': np.array([0.0, 0.1, 0.2, 0.3]),
+            's': np.array([1900.0, 1950.0, 2000.0, 2050.0]),
+            'z': np.array([100.0, 150.0, 200.0, 250.0]),
+            'eta': np.array([1.0, np.nan, 2.0, np.inf]),
+        }
+        analyzer.load_hits("A", hits)
+        analyzer.load_hits("B", hits)
+
+        d = analyzer.compute_wasserstein_nd("A", "B", ("eta", "phi"), max_samples=None)
+
+        assert d == pytest.approx(0.0, abs=1e-8)
+
     def test_plot_clustering_without_energy_weights(self, loaded_analyzer, temp_dir):
         """use_energy=False falls back to plain hit counting."""
         loaded_analyzer.plot_clustering("evt_0", prefix="test", bins=10, use_energy=False)
@@ -193,6 +307,35 @@ class TestComparisonAnalyzer:
         # Registered under the given name, both per-event and aggregated
         assert set(analyzer.data["MC"].keys()) == set(events.keys())
         assert analyzer.aggregated_data()["MC"] is analyzer.aggr_data["MC"]
+
+    def test_load_from_dict_includes_time_when_present(self, rng):
+        """A 5th (time) column in the events gets picked up when time_range is set."""
+        analyzer = ComparisonAnalyzer(**var_range_with_time)
+
+        n_hits = 50
+        events = make_events_with_time(2, n_hits, rng)
+        hits = analyzer.load_from_dict("MC", events, is_sphered=False)
+
+        assert 'time' in hits
+        assert len(hits['time']) == 2 * n_hits
+
+    def test_load_from_dict_omits_time_when_absent(self, rng):
+        """4-column (no time) events still load fine, with no 'time' key."""
+        analyzer = ComparisonAnalyzer(**var_range)
+
+        hits = analyzer.load_from_dict("MC", make_events(2, 50, rng), is_sphered=False)
+
+        assert 'time' not in hits
+
+    def test_plot_kinematics_1d_with_time(self, temp_dir, rng):
+        """plot_kinematics_1d renders a time panel when both datasets carry it."""
+        analyzer = ComparisonAnalyzer(**var_range_with_time, output_dir=temp_dir)
+        analyzer.load_from_dict("MC", make_events_with_time(2, 50, rng), is_sphered=False)
+        analyzer.load_from_dict("Generated", make_events_with_time(2, 50, rng), is_sphered=False)
+
+        analyzer.plot_kinematics_1d("MC", "Generated", prefix="test_time")
+
+        assert (Path(temp_dir) / "test_time_overlay.png").exists()
 
     def test_load_from_dict_requires_sphering(self, rng):
         """Sphered data without a sphering object is an error."""

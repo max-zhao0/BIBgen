@@ -35,10 +35,11 @@ def main(args):
 
     print(f"Writing generated events to {outpath}")
     with h5py.File(outpath, "w") as fout:
-        # Events are written in physical units: un-sphered, with E (not ln E) in GeV.
+        # Events are written in physical units: un-sphered, with E (not ln E) in GeV and t (not ln(1+t)) in ns.
         # plot_comparison.py reads these attributes to skip its own un-sphering.
         fout.attrs["sphered"] = False
         fout.attrs["log_energy"] = False
+        fout.attrs["log_time"] = False
         for event_no, event in enumerate(generator.generate_files(nevents)):
             event_id = "evt_{}".format(event_no)
             fout.create_dataset(event_id, data=event)

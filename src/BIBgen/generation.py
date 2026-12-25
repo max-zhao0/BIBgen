@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from BIBgen.features import N_SCALAR_FEATURES
 from BIBgen.preprocessing import Sphering
 
 def generate_sphered(
@@ -41,7 +42,7 @@ def generate_sphered(
     Returns
     -------
     event : torch.Tensor
-        The generated event with shape (n_members, 4)
+        The generated event with shape (n_members, N_SCALAR_FEATURES)
 
     Raises
     ------
@@ -51,7 +52,7 @@ def generate_sphered(
         If variances predicted by model become non-finite
     """
     model = model.to(device)
-    current_event = torch.normal(mean=0, std=1, size=(n_members, 4), device=device)
+    current_event = torch.normal(mean=0, std=1, size=(n_members, N_SCALAR_FEATURES), device=device)
     if verbosity >= 1:
         print("White noise:", current_event[:10])
 
@@ -81,6 +82,10 @@ def generate_sphered(
                 "x max", current_event.abs().max().item(),
                 "x mean", current_event.abs().mean().item(),
                 flush=True)
+                print("    per-column |x| max", current_event.abs().amax(dim=0).tolist(),
+                "| mu max", mu.abs().amax(dim=0).tolist(),
+                "| var max", (var.amax(dim=0).tolist() if var.dim() > 0 else var.item()),
+                flush=True)
 
     return current_event
 
@@ -89,8 +94,8 @@ class Generator:
     Generate an arbitrary number of events in physical units, with sizes drawn from
     the empirical hit-count distribution of a training file.
 
-    The hit-count distribution, the sphering transformation and the `log_energy` flag
-    are computed once with `calculate_cache` and stored with `save_cache`, so
+    The hit-count distribution, the sphering transformation and the `log_energy` and
+    `log_time` flags are computed once with `calculate_cache` and stored with `save_cache`, so
     generation jobs only need the small `.npz` cache, not the (large) training HDF5.
     """
 
@@ -101,10 +106,21 @@ class Generator:
 
         self.sphering: Sphering | None = None
         self.log_energy: bool | None = None
+        self.log_time: bool | None = None
         self.sorted_nhits: np.ndarray | None = None
 
     def infer_log_energy(self):
         return bool(self.sphering.mu[0] < 0)
+
+    def _resolve_log_time(self, stored_log_time, path: str) -> bool:
+        """Return the stored `log_time` flag, refusing to guess it for data that has a time feature."""
+        if stored_log_time is not None:
+            return bool(stored_log_time)
+        if len(self.sphering.mu) > 4:
+            msg = (f"{path} has a time feature but no log_time flag; recalculate the cache "
+                   "from a raw_* training file that stores it")
+            raise ValueError(msg)
+        return False
 
     def infer_phi_bound(self) -> float:
         """
@@ -147,7 +163,7 @@ class Generator:
 
     def calculate_cache(self, training_file: str) -> None:
         """
-        Read the hit-count distribution, sphering and `log_energy` flag from a training file.
+        Read the hit-count distribution, sphering and log flags from a training file.
 
         Only dataset shapes are read, so no hit data is loaded into memory. If the file
         predates the `log_energy` attribute, the flag is inferred with `infer_log_energy`
@@ -158,6 +174,11 @@ class Generator:
         training_file : str
             Path to a `raw_*` or `diffused_*` HDF5 file with `training`, `validation`
             and `transformation` groups
+
+        Raises
+        ------
+        ValueError
+            If the file has a time feature but no `log_time` attribute (as in `diffused_*` files)
         """
         assert training_file.endswith(".hdf5")
         nhits: list[int] = []
@@ -168,6 +189,7 @@ class Generator:
             mu = np.array(f["transformation/mu"])
             std = np.array(f["transformation/std"])
             stored_log_energy = f["transformation"].attrs.get("log_energy")
+            stored_log_time = f["transformation"].attrs.get("log_time")
 
         self.sphering = Sphering(mu, std)
         if stored_log_energy is None:
@@ -179,11 +201,12 @@ class Generator:
             )
         else:
             self.log_energy = bool(stored_log_energy)
+        self.log_time = self._resolve_log_time(stored_log_time, training_file)
         self.sorted_nhits = np.sort(np.array(nhits))
 
     def save_cache(self, outpath: str) -> None:
         """
-        Save the hit-count distribution, sphering and `log_energy` flag to an `.npz` file.
+        Save the hit-count distribution, sphering and log flags to an `.npz` file.
 
         Raises
         ------
@@ -200,6 +223,7 @@ class Generator:
             mu=self.sphering.mu,
             std=self.sphering.std,
             log_energy=self.log_energy,
+            log_time=bool(self.log_time),
         )
 
     def load_cache(self, inpath: str) -> None:
@@ -208,6 +232,11 @@ class Generator:
 
         Caches written before `log_energy` was stored have it inferred with
         `infer_log_energy`, with a warning.
+
+        Raises
+        ------
+        ValueError
+            If the cache has a time feature but predates the `log_time` flag
         """
         assert inpath.endswith(".npz")
         with np.load(inpath) as fin:
@@ -222,22 +251,24 @@ class Generator:
                     f"{inpath} has no log_energy entry; inferred log_energy={self.log_energy}",
                     stacklevel=2,
                 )
+            stored_log_time = fin["log_time"] if "log_time" in fin.files else None
+            self.log_time = self._resolve_log_time(stored_log_time, inpath)
 
     def unsphere(self, sphered: torch.Tensor) -> np.ndarray:
         """
-        Map a sphered event back to physical units `(E [GeV], phi, s [mm], z [mm])`.
+        Map a sphered event back to physical units `(E [GeV], phi, s [mm], z [mm], t [ns])`.
 
-        Undoes the sphering, then exponentiates the energy feature if it was stored as ln(E).
+        Undoes the sphering, then inverts ln(E) and ln(1+t) if the features were stored as such.
 
         Parameters
         ----------
         sphered : torch.Tensor
-            Sphered event of shape `(n_hits, 4)`
+            Sphered event of shape `(n_hits, N_SCALAR_FEATURES)`
 
         Returns
         -------
         event : numpy.ndarray
-            Event of shape `(n_hits, 4)` in physical units, float32
+            Event of shape `(n_hits, N_SCALAR_FEATURES)` in physical units, float32
         """
         if self.sphering is None or self.log_energy is None:
             msg = "Cache must be calculated or loaded before unsphering"
@@ -247,6 +278,8 @@ class Generator:
         event = std * sphered.cpu().numpy().astype(np.float64) + mu  # Sphering.untransform
         if self.log_energy:
             event[:, 0] = np.exp(event[:, 0])
+        if self.log_time:
+            event[:, 4] = np.expm1(event[:, 4])
         return event.astype(np.float32)
 
     def generate_files(self, nevents: int, rng: np.random.Generator | None = None) -> Iterator[np.ndarray]:
@@ -268,7 +301,8 @@ class Generator:
         Yields
         ------
         event : numpy.ndarray
-            Event of shape `(n_hits, 4)` in physical units `(E [GeV], phi, s [mm], z [mm])`
+            Event of shape `(n_hits, N_SCALAR_FEATURES)` in physical units
+            `(E [GeV], phi, s [mm], z [mm], t [ns])`
         """
         if self.sorted_nhits is None or self.sphering is None or self.log_energy is None:
             msg = "Cache must be calculated or loaded before generating"
@@ -316,7 +350,8 @@ class Generator:
         Returns
         -------
         bx : numpy.ndarray
-            Hits of shape `(n_hits, 4)` in physical units `(E [GeV], phi, s [mm], z [mm])`
+            Hits of shape `(n_hits, N_SCALAR_FEATURES)` in physical units
+            `(E [GeV], phi, s [mm], z [mm], t [ns])`
 
         Raises
         ------
@@ -340,7 +375,8 @@ class Generator:
             start = window_starts[ifile]
             window = file[(file[:,1] >= start) & (file[:,1] < start + stave_width)]
             for istave in range(n_staves):
-                rotated = window + np.array([[0., istave * stave_width, 0., 0.]])
+                rotated = window.astype(np.float64)
+                rotated[:,1] += istave * stave_width
                 # Wrap into [-pi, pi) however many turns out of range phi is
                 rotated[:,1] = (rotated[:,1] + np.pi) % (2*np.pi) - np.pi
                 to_overlay.append(rotated)

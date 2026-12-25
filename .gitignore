@@ -228,7 +228,12 @@ __marimo__/
 *.png
 private
 *.txt
+*.pdf
+*.svg
 data/
+
+# Cache
+*DS_Store
 
 # Test size files
 *test_sizes*.csv
