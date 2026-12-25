@@ -228,11 +228,11 @@ __marimo__/
 *.png
 private
 *.txt
+data/
 
 # Test size files
 *test_sizes*.csv
 *.csv
 *.npz
-
 # Slop
 CLAUDE.md

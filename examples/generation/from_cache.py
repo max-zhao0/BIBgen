@@ -39,7 +39,7 @@ def main(args):
         # plot_comparison.py reads these attributes to skip its own un-sphering.
         fout.attrs["sphered"] = False
         fout.attrs["log_energy"] = False
-        for event_no, event in enumerate(generator.generate(nevents)):
+        for event_no, event in enumerate(generator.generate_files(nevents)):
             event_id = "evt_{}".format(event_no)
             fout.create_dataset(event_id, data=event)
             print("Wrote {} of shape {} to {}".format(event_id, event.shape, outpath))

@@ -17,7 +17,7 @@ def main(args):
 
     return 0
 
-# uv run write_generator_cache.py ../../data/raw_cyl_phipi4_large.hdf5 -o generator_cache.npz
+# uv run write_generator_cache.py /scratch/maxzhao/BIBgen/data/best/best_weights/raw_cyl_phipi4_v9_filtered_logE_medium.hdf5 -o best_generator_cache.npz
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Caches the event size distribution and sphering of training data for use by from_cache.py")
     parser.add_argument("training_file", help="Path to training data (preferably undiffused)")

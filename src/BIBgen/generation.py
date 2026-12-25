@@ -10,7 +10,6 @@ from torch import nn
 
 from BIBgen.preprocessing import Sphering
 
-
 def generate_sphered(
     model : nn.Module,
     n_members : int,
@@ -85,35 +84,6 @@ def generate_sphered(
 
     return current_event
 
-def infer_log_energy(mu: np.ndarray) -> bool:
-    """
-    Infer whether the energy feature was stored as ln(E), for files that predate the
-    `log_energy` attribute.
-
-    BIB hit energies are far below 1 GeV, so the mean of ln(E) is negative while the
-    mean of raw E is positive.
-
-    Parameters
-    ----------
-    mu : numpy.ndarray
-        Sphering mean with the energy feature first
-
-    Returns
-    -------
-    log_energy : bool
-        True if the energy feature looks like ln(E)
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> infer_log_energy(np.array([-10.1, 0.0, 2000.0, 0.0]))
-    True
-    >>> infer_log_energy(np.array([1.6e-4, 0.0, 2000.0, 0.0]))
-    False
-    """
-    return bool(mu[0] < 0)
-
-
 class Generator:
     """
     Generate an arbitrary number of events in physical units, with sizes drawn from
@@ -132,6 +102,31 @@ class Generator:
         self.sphering: Sphering | None = None
         self.log_energy: bool | None = None
         self.sorted_nhits: np.ndarray | None = None
+
+    def infer_log_energy(self):
+        return bool(self.sphering.mu[0] < 0)
+
+    def infer_phi_bound(self) -> float:
+        """
+        Infer the half-width of the training phi slice from the sphering.
+
+        Assumes the slice is `|phi| <= phi_bound` and uniformly populated, for which
+        `std(phi) = phi_bound / sqrt(3)`.
+
+        Returns
+        -------
+        phi_bound : float
+            Estimated half-width of the slice in radians, at most pi
+
+        Raises
+        ------
+        ValueError
+            If the cache has not been calculated or loaded
+        """
+        if self.sphering is None:
+            msg = "Cache must be calculated or loaded before inferring the phi bound"
+            raise ValueError(msg)
+        return min(float(np.sqrt(3) * self.sphering.std[1]), np.pi)
 
     def load_model(self, model: nn.Module, device: torch.device, schedule: torch.Tensor | None = None) -> None:
         """
@@ -176,7 +171,7 @@ class Generator:
 
         self.sphering = Sphering(mu, std)
         if stored_log_energy is None:
-            self.log_energy = infer_log_energy(mu)
+            self.log_energy = self.infer_log_energy()
             warnings.warn(
                 f"{training_file} has no log_energy attribute; inferred log_energy={self.log_energy} "
                 f"from energy mean {mu[0]:.3g}",
@@ -222,7 +217,7 @@ class Generator:
             if "log_energy" in fin.files:
                 self.log_energy = bool(fin["log_energy"])
             else:
-                self.log_energy = infer_log_energy(mu)
+                self.log_energy = self.infer_log_energy()
                 warnings.warn(
                     f"{inpath} has no log_energy entry; inferred log_energy={self.log_energy}",
                     stacklevel=2,
@@ -254,7 +249,7 @@ class Generator:
             event[:, 0] = np.exp(event[:, 0])
         return event.astype(np.float32)
 
-    def generate(self, nevents: int, rng: np.random.Generator | None = None) -> Iterator[np.ndarray]:
+    def generate_files(self, nevents: int, rng: np.random.Generator | None = None) -> Iterator[np.ndarray]:
         """
         Generate events lazily, one at a time, so that memory does not grow with `nevents`.
 
@@ -289,3 +284,65 @@ class Generator:
 
         for n in gen_nhits:
             yield self.unsphere(generate_sphered(self.model, int(n), self.device, self.schedule))
+
+    def generate_bx(
+        self,
+        nfiles : int = 1666,
+        rng: np.random.Generator | None = None,
+        phi_bound : float | None = None,
+        n_staves : int = 12,
+    ) -> np.ndarray:
+        """
+        Generate a full-azimuth bunch crossing by overlaying `nfiles` generated files.
+
+        From each file, a window exactly one stave wide is cut at a random phi and copied
+        onto all `n_staves` staves, which tiles the full azimuth. Copies are rotated by whole
+        numbers of staves, so every hit keeps its `s`-phi relation. The window centre is
+        uniform over one stave width about phi = 0, so the seams between copies are uniform
+        in phi over many files, and windows never reach past `|phi| = 2*pi / n_staves`,
+        which keeps them clear of the edges of the trained slice.
+
+        Parameters
+        ----------
+        phi_bound : float | None
+            Half-width of the trained phi slice (inferred with `infer_phi_bound` if None)
+        nfiles : int
+            Number of files to overlay
+        rng : numpy.random.Generator | None
+            Source of randomness for event sizes and window positions (fresh entropy if None)
+        n_staves : int
+            Number of identical staves around the barrel
+
+        Returns
+        -------
+        bx : numpy.ndarray
+            Hits of shape `(n_hits, 4)` in physical units `(E [GeV], phi, s [mm], z [mm])`
+
+        Raises
+        ------
+        ValueError
+            If the trained slice is not wider than two staves, the reach of the windows
+        """
+        rng = rng if rng is not None else np.random.default_rng()
+        files_iter = self.generate_files(nfiles, rng)
+
+        if phi_bound is None:
+            phi_bound = self.infer_phi_bound()
+
+        stave_width = 2 * np.pi / n_staves
+        if phi_bound <= stave_width:
+            msg = f"phi_bound={phi_bound:.3g} must exceed the stave width {stave_width:.3g}"
+            raise ValueError(msg)
+        window_starts = rng.uniform(-stave_width, 0, size=nfiles)
+
+        to_overlay = []
+        for ifile, file in enumerate(files_iter):
+            start = window_starts[ifile]
+            window = file[(file[:,1] >= start) & (file[:,1] < start + stave_width)]
+            for istave in range(n_staves):
+                rotated = window + np.array([[0., istave * stave_width, 0., 0.]])
+                # Wrap into [-pi, pi) however many turns out of range phi is
+                rotated[:,1] = (rotated[:,1] + np.pi) % (2*np.pi) - np.pi
+                to_overlay.append(rotated)
+
+        return np.concatenate(to_overlay)
